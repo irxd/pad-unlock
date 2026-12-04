@@ -27,6 +27,8 @@ target_link_libraries(padunlock
   ScePowerForDriver_stub
   SceRtcForDriver_stub
   SceIofilemgrForDriver_stub
+  SceKernelSuspendForDriver_stub
+  SceSysconForDriver_stub
 )
 
 set_target_properties(padunlock

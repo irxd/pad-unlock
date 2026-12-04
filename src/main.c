@@ -26,6 +26,12 @@
 */
 
 #include <vitasdkkern.h>
+#include <psp2kern/kernel/suspend.h>
+#include <psp2kern/kernel/syscon.h>
+
+/* Exported by ScePowerForDriver (NID 0x3EA75C88) and present in the stub
+   library, but missing from psp2kern/power.h. */
+int kscePowerRequestDisplayOn(void);
 #include <taihen.h>
 #include <string.h>
 #include <stdio.h>
@@ -37,6 +43,14 @@
 #define STICK_THRESHOLD    90      /* 0..127 deflection from center (128)   */
 #define SWIPE_MS           300     /* duration of the synthetic swipe       */
 #define SWIPE_TAIL_MS      60      /* keep finger at end point before lift  */
+#define WAKE_MS            200     /* wait after waking the screen, before
+                                      the swipe starts                       */
+#define WAKE_TIMEOUT_MS    1500    /* give up waiting for the display-on
+                                      callback after this long               */
+/* SceShell reads the panel at ~60 Hz, so a full swipe is seen ~20 times.
+   Fewer than this means SceShell didn't get the swipe: stay armed so the
+   next press retries. */
+#define MIN_INJECTED       5
 
 /* Front panel is 1920x1088 (0..1919, 0..1087). Start in top-right corner and
    drag diagonally toward the bottom-left, like peeling a sticker. */
@@ -70,6 +84,16 @@
 #define BTN_CIRCLE   0x00002000
 #define BTN_CROSS    0x00004000
 #define BTN_SQUARE   0x00008000
+/* ksceSysconGetControlsInfo() bit for each of those buttons. Active low: a
+   pressed button clears its bit. Mapped on a PCH-2000 by pressing each
+   button and comparing with SceCtrl. */
+static const struct { uint32_t syscon, ctrl; } syscon_map[] = {
+  { 0x0001, BTN_UP },     { 0x0002, BTN_RIGHT },    { 0x0004, BTN_DOWN },
+  { 0x0008, BTN_LEFT },   { 0x0010, BTN_TRIANGLE }, { 0x0020, BTN_CIRCLE },
+  { 0x0040, BTN_CROSS },  { 0x0080, BTN_SQUARE },   { 0x0100, BTN_SELECT },
+  { 0x0200, BTN_L },      { 0x0400, BTN_R },        { 0x0800, BTN_START },
+};
+
 #define HOLD_BUTTONS (BTN_SELECT | BTN_START | BTN_UP | BTN_RIGHT | BTN_DOWN | \
                       BTN_LEFT | BTN_L | BTN_R | BTN_TRIANGLE | BTN_CIRCLE |   \
                       BTN_CROSS | BTN_SQUARE)
@@ -83,7 +107,11 @@
      wake from screen-off  0x00800000  APP_RESUMING (system never suspended)
    After the first real resume, 0x80 (AFTER_SYSTEM_RESUME) stays set in every
    later callback, including sleep and PS-button presses, so it must NOT arm
-   the plugin. */
+   the plugin.
+   If the lockscreen sits idle, the screen turns off while the system stays
+   awake (LED green). That reports 0x00400000 APP_SUSPEND on its own, and
+   turning the screen back on reports 0x00800000 APP_RESUMING. */
+#define PWR_CB_APP_SUSPEND         0x00400000
 #define PWR_CB_SYSTEM_RESUMING     0x00020000
 #define PWR_CB_SYSTEM_RESUME       0x00040000
 #define PWR_CB_APP_RESUME          0x00200000
@@ -142,6 +170,10 @@ static volatile SceUID shell_pid = -1;
 
 /* armed: lockscreen is (probably) visible and we're allowed to swipe */
 static volatile int armed = 0;
+
+/* display_off: the screen was turned off (APP_SUSPEND) and hasn't come back
+   on yet. A fake swipe now would unlock behind a dark screen. */
+static volatile int display_off = 0;
 
 /* Published by the worker thread, consumed by touch hooks.
    bit31 = active, bits 16..27 = x, bits 0..11 = y. One 32-bit word so hooks
@@ -297,8 +329,12 @@ static int ksceTouchReadRegion_patched(SceUInt32 port, SceTouchData *pData, SceU
 static int power_cb(int notifyId, int notifyCount, int powerInfo, void *common) {
   pwr_cb_flags |= (uint32_t)powerInfo; /* accumulate until the worker logs it */
   pwr_cb_count++;
-  if (powerInfo & PWR_CB_ARM_MASK)
+  if (powerInfo & PWR_CB_APP_SUSPEND)
+    display_off = 1;
+  if (powerInfo & PWR_CB_ARM_MASK) {
+    display_off = 0;
     armed = 1;
+  }
   return 0;
 }
 
@@ -308,13 +344,42 @@ static inline uint32_t pack_point(int x, int y) {
   return 0x80000000 | ((uint32_t)(x & 0xFFF) << 16) | (uint32_t)(y & 0xFFF);
 }
 
+/* Buttons held according to syscon, as SceCtrl button bits. */
+static uint32_t syscon_buttons(void) {
+  SceUInt32 raw = 0;
+  if (ksceSysconGetControlsInfo(&raw) < 0)
+    return 0;
+  uint32_t out = 0;
+  for (unsigned i = 0; i < sizeof(syscon_map) / sizeof(syscon_map[0]); i++)
+    if (!(raw & syscon_map[i].syscon))
+      out |= syscon_map[i].ctrl;
+  return out;
+}
+
 static int stick_out(uint8_t v) {
   int d = (int)v - 128;
   return d > STICK_THRESHOLD || d < -STICK_THRESHOLD;
 }
 
-static void start_swipe(SceInt64 *swipe_start, SceInt64 now, const char *why,
-                        const SceCtrlData *ctrl) {
+/* Wake the screen before swiping. If the lockscreen sat idle, the screen may
+   be dimmed or off (LED still green) while the system is awake. A fake touch
+   doesn't count as user activity, and a power tick only resets the idle
+   timers, so a screen that is already off is turned back on explicitly.
+   Without this SceShell would unlock with the screen left off. */
+static void start_wake(SceInt64 *wake_start, SceInt64 now, const char *why,
+                       const SceCtrlData *ctrl) {
+  int off = display_off;
+  int on_ret = off ? kscePowerRequestDisplayOn() : 0;
+  int ret = ksceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
+  *wake_start = now;
+  log_printf("wake (%s) display_off=%d on=%08X tick=%08X btns=%08X "
+             "lx=%u ly=%u rx=%u ry=%u polls=%u",
+             why, off, (unsigned)on_ret, (unsigned)ret,
+             (unsigned)ctrl->buttons, ctrl->lx, ctrl->ly, ctrl->rx, ctrl->ry,
+             (unsigned)stat_shell_polls);
+}
+
+static void start_swipe(SceInt64 *swipe_start, SceInt64 now) {
   /* Fresh touch ID per gesture (1..126, never 0x00/0x7F). */
   uint8_t id = fake_id + 1;
   if (id < 1 || id > 126)
@@ -323,9 +388,8 @@ static void start_swipe(SceInt64 *swipe_start, SceInt64 now, const char *why,
 
   *swipe_start = now;
   stat_injected = 0;
-  log_printf("swipe start (%s) id=%u btns=%08X lx=%u ly=%u rx=%u ry=%u polls=%u",
-             why, (unsigned)id, (unsigned)ctrl->buttons, ctrl->lx, ctrl->ly,
-             ctrl->rx, ctrl->ry, (unsigned)stat_shell_polls);
+  log_printf("swipe start id=%u polls=%u", (unsigned)id,
+             (unsigned)stat_shell_polls);
 }
 
 static int worker_thread(SceSize args, void *argp) {
@@ -338,6 +402,8 @@ static int worker_thread(SceSize args, void *argp) {
 
   SceInt64 hold_start = 0;      /* 0 = no qualifying input held           */
   int need_release = 0;         /* wait for all input released before next */
+  SceInt64 wake_start = 0;      /* 0 = not waiting for the screen to wake  */
+  SceInt64 screen_on_time = 0;  /* when the screen was seen on during wake */
   SceInt64 swipe_start = 0;     /* 0 = no swipe in progress                */
   int was_armed = armed;
   int logged_disarmed_press = 0;
@@ -410,8 +476,40 @@ static int worker_thread(SceSize args, void *argp) {
       poll_mark_time = now;
     }
 
+    /* ---- wait for the screen to come on, then swipe ---- */
+    if (wake_start) {
+      ksceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
+      /* Wait until the display-on callback has arrived, then WAKE_MS more so
+         the lockscreen is drawn and SceShell reads touch at full rate.
+         Waiting for the callback also keeps its re-arm from landing after
+         the swipe, on the LiveArea. */
+      if (!display_off && !screen_on_time)
+        screen_on_time = now;
+      int ready = screen_on_time &&
+                  now - screen_on_time >= (SceInt64)WAKE_MS * 1000;
+      int timed_out = now - wake_start >= (SceInt64)WAKE_TIMEOUT_MS * 1000;
+      if (ready) {
+        log_printf("screen on after %u ms",
+                   (unsigned)((now - wake_start) / 1000));
+        wake_start = 0;
+        screen_on_time = 0;
+        start_swipe(&swipe_start, now);
+      } else if (timed_out) {
+        /* Swiping now would unlock behind a dark screen. Stay armed; the
+           next press (or a PS-button wake) tries again. */
+        log_printf("screen still off after %u ms, no swipe",
+                   (unsigned)((now - wake_start) / 1000));
+        wake_start = 0;
+        screen_on_time = 0;
+      } else {
+        ksceKernelDelayThreadCB(4 * 1000);
+        continue;
+      }
+    }
+
     /* ---- run an active swipe ---- */
     if (swipe_start) {
+      ksceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
       uint32_t elapsed_ms = (uint32_t)(now - swipe_start) / 1000;
       if (elapsed_ms < SWIPE_MS) {
         int x = SWIPE_X0 + (SWIPE_X1 - SWIPE_X0) * (int)elapsed_ms / SWIPE_MS;
@@ -422,8 +520,12 @@ static int worker_thread(SceSize args, void *argp) {
       } else {
         fake_point = 0;   /* lift finger */
         swipe_start = 0;
-        armed = 0;
-        log_printf("swipe end: injected=%u", (unsigned)stat_injected);
+        /* Only disarm if SceShell actually saw the swipe; otherwise the
+           next press tries again. */
+        if (stat_injected >= MIN_INJECTED)
+          armed = 0;
+        log_printf("swipe end: injected=%u -> %s", (unsigned)stat_injected,
+                   stat_injected >= MIN_INJECTED ? "disarm" : "stay armed");
       }
       ksceKernelDelayThreadCB(4 * 1000);
       continue;
@@ -440,6 +542,14 @@ static int worker_thread(SceSize args, void *argp) {
     SceCtrlData ctrl;
     memset(&ctrl, 0, sizeof(ctrl));
     int got = ksceCtrlPeekBufferPositive(0, &ctrl, 1);
+
+    /* While the screen is off, the system narrows the button mask for all
+       processes to PS/power/volume (observed 0x603F0000), and SceCtrl
+       applies it when sampling, so the buttons we use read as 0 there. Read
+       them from syscon instead, which reports the physical buttons below
+       that mask. The sticks aren't masked and still come from SceCtrl. */
+    if (display_off && armed && got > 0)
+      ctrl.buttons |= syscon_buttons();
 
     int any_btn = got > 0 && (ctrl.buttons & HOLD_BUTTONS);
     int sticks  = got > 0 &&
@@ -459,12 +569,12 @@ static int worker_thread(SceSize args, void *argp) {
       }
     } else if (!need_release) {
       if (sticks) {
-        start_swipe(&swipe_start, now, "stick", &ctrl);
+        start_wake(&wake_start, now, "stick", &ctrl);
         need_release = 1;
       } else if (!hold_start) {
         hold_start = now;
       } else if (now - hold_start >= (SceInt64)HOLD_MS * 1000) {
-        start_swipe(&swipe_start, now, "button", &ctrl);
+        start_wake(&wake_start, now, "button", &ctrl);
         need_release = 1;
         hold_start = 0;
       }

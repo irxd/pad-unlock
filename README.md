@@ -36,8 +36,8 @@ PadUnlock is a kernel plugin. It hooks the SceTouch kernel read functions (`ksce
 The plugin only acts while the lockscreen is on screen:
 
 1. It **arms** at boot and every time the Vita wakes from sleep, because that's when the lockscreen appears. Wake-up is detected with a kernel power callback.
-2. While armed, holding a button or pushing a stick starts one fake swipe.
-3. It **disarms** after that swipe, or after you peel the screen with your own finger.
+2. While armed, holding a button or pushing a stick first wakes the screen, in case it has dimmed or turned off while the lockscreen sat idle, and then starts one fake swipe. While the screen is off, the system blocks the buttons in SceCtrl, so the plugin reads them from syscon instead.
+3. It **disarms** after that swipe, or after you peel the screen with your own finger. If SceShell didn't receive the swipe, the plugin stays armed and the next press tries again.
 
 So holding a button on the LiveArea, where the same corner peel closes the app bubble, does nothing. Games and apps never see the fake finger, because injection only happens for the SceShell process.
 
@@ -59,7 +59,7 @@ Some plugins keep the Vita from fully suspending when you press power: the scree
 
 ## Compatibility
 
-- Tested on a real PS Vita with HENkaku/taiHEN: unlock at boot, unlock after sleep with a button or either stick, and no effect on the LiveArea after unlocking.
+- Tested on a real PS Vita with HENkaku/taiHEN: unlock at boot, unlock after sleep with a button or either stick, unlock after the lockscreen has turned the screen off (PCH-2000), and no effect on the LiveArea after unlocking.
 - No firmware-specific offsets are used, so it is expected to work on other firmwares supported by taiHEN, but these haven't been tested.
 - PS TV has no touch screen, so the plugin does nothing there.
 
